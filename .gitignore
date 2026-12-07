@@ -1,0 +1,7 @@
+build/
+*.dll
+*.exe
+*.pdb
+.vs/
+bin/
+obj/
