@@ -296,7 +296,7 @@ namespace NinjaTraderRiskControl.UI
             gv.Columns.Add(new GridViewColumn
             {
                 Header = "账户",
-                Width = 150,
+                Width = 185,
                 DisplayMemberBinding = new Binding("AccountName")
             });
             gv.Columns.Add(new GridViewColumn
@@ -369,8 +369,12 @@ namespace NinjaTraderRiskControl.UI
                 BorderThickness = new Thickness(1),
                 FontFamily = new FontFamily("Consolas"),
                 FontSize = 11.5,
+                Template = CreateScrollableListBoxTemplate(),
                 ItemTemplate = CreateColoredTextTemplate("Text", "Foreground")
             };
+            ScrollViewer.SetVerticalScrollBarVisibility(logListBox, ScrollBarVisibility.Visible);
+            ScrollViewer.SetHorizontalScrollBarVisibility(logListBox, ScrollBarVisibility.Auto);
+            ScrollViewer.SetCanContentScroll(logListBox, false);
             Grid.SetRow(logListBox, 1);
             grid.Children.Add(logListBox);
 
@@ -414,6 +418,41 @@ namespace NinjaTraderRiskControl.UI
                 FontSize = 12,
                 Cursor = System.Windows.Input.Cursors.Hand
             };
+        }
+
+        private static ControlTemplate CreateScrollableListBoxTemplate()
+        {
+            ControlTemplate template = new ControlTemplate(typeof(ListBox));
+
+            FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+            border.SetBinding(Border.BackgroundProperty, new Binding("Background")
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderBrushProperty, new Binding("BorderBrush")
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+            });
+            border.SetBinding(Border.BorderThicknessProperty, new Binding("BorderThickness")
+            {
+                RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+            });
+            border.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+
+            FrameworkElementFactory scrollViewer = new FrameworkElementFactory(typeof(ScrollViewer));
+            scrollViewer.SetValue(FrameworkElement.FocusableProperty, false);
+            scrollViewer.SetValue(Control.PaddingProperty, new Thickness(2));
+            scrollViewer.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Visible);
+            scrollViewer.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            scrollViewer.SetValue(ScrollViewer.CanContentScrollProperty, false);
+
+            FrameworkElementFactory itemsPresenter = new FrameworkElementFactory(typeof(ItemsPresenter));
+            itemsPresenter.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+
+            scrollViewer.AppendChild(itemsPresenter);
+            border.AppendChild(scrollViewer);
+            template.VisualTree = border;
+            return template;
         }
 
         private static DataTemplate CreateColoredTextTemplate(string textProperty, string brushProperty)

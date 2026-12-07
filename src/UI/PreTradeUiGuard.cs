@@ -36,6 +36,7 @@ namespace NinjaTraderRiskControl.UI
         private static readonly string[] SuperDomReverseButtons = { "btnRev" };
 
         private const double DisabledButtonOpacity = 0.35;
+        private const string BlockTooltipPrefix = "风控拦截: ";
 
         private readonly object stateLock = new object();
         private readonly Dictionary<Button, DisabledButtonState> disabledButtons = new Dictionary<Button, DisabledButtonState>();
@@ -336,10 +337,15 @@ namespace NinjaTraderRiskControl.UI
                     {
                         if (!disabledButtons.ContainsKey(btn))
                         {
+                            string currentTip = btn.ToolTip as string;
+                            bool isStaleTip = !string.IsNullOrEmpty(currentTip) &&
+                                currentTip.StartsWith(BlockTooltipPrefix, StringComparison.Ordinal);
+                            double origOpacity = (btn.Opacity <= DisabledButtonOpacity + 0.05) ? 1.0 : btn.Opacity;
+
                             disabledButtons[btn] = new DisabledButtonState
                             {
-                                OriginalToolTip = btn.ToolTip,
-                                OriginalOpacity = btn.Opacity
+                                OriginalToolTip = isStaleTip ? null : btn.ToolTip,
+                                OriginalOpacity = origOpacity
                             };
                         }
                     }
@@ -350,7 +356,7 @@ namespace NinjaTraderRiskControl.UI
                     if (Math.Abs(btn.Opacity - DisabledButtonOpacity) > 0.01)
                         btn.Opacity = DisabledButtonOpacity;
 
-                    string tip = "风控拦截: " + blockReason;
+                    string tip = BlockTooltipPrefix + blockReason;
                     if (!string.Equals(btn.ToolTip as string, tip, StringComparison.Ordinal))
                         btn.ToolTip = tip;
                 }
@@ -372,6 +378,22 @@ namespace NinjaTraderRiskControl.UI
                         btn.IsEnabled = true;
                         btn.ToolTip = origState.OriginalToolTip;
                         btn.Opacity = origState.OriginalOpacity;
+                    }
+                    else
+                    {
+                        // Self-heal buttons left disabled/dimmed by a previous AddOn instance across F5 recompilation.
+                        string currentTip = btn.ToolTip as string;
+                        bool hasStaleBlockTip = !string.IsNullOrEmpty(currentTip) &&
+                            currentTip.StartsWith(BlockTooltipPrefix, StringComparison.Ordinal);
+                        bool hasStaleDimmedState = Math.Abs(btn.Opacity - DisabledButtonOpacity) < 0.05;
+
+                        if (hasStaleBlockTip || hasStaleDimmedState)
+                        {
+                            btn.IsEnabled = true;
+                            btn.Opacity = 1.0;
+                            if (hasStaleBlockTip)
+                                btn.ToolTip = null;
+                        }
                     }
                 }
             }
