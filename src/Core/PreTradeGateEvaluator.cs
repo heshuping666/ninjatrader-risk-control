@@ -42,11 +42,62 @@ namespace NinjaTraderRiskControl.Core
             DateTime utcNow,
             out string reason)
         {
+            return IsAccountBlockedForOpening(accountName, config, activityStore, utcNow, false, out reason);
+        }
+
+        public static bool IsAccountBlockedForOpening(
+            string accountName,
+            RiskConfig config,
+            DailyActivityStore activityStore,
+            DateTime utcNow,
+            bool isExemptAccount,
+            out string reason)
+        {
+            return IsAccountBlockedForOpening(
+                accountName,
+                config,
+                activityStore,
+                utcNow,
+                isExemptAccount,
+                isExemptAccount,
+                out reason);
+        }
+
+        public static bool IsAccountBlockedForOpening(
+            string accountName,
+            RiskConfig config,
+            DailyActivityStore activityStore,
+            DateTime utcNow,
+            bool isExemptAccount,
+            bool isCooldownExempt,
+            out string reason)
+        {
             reason = string.Empty;
-            if (config == null || string.IsNullOrWhiteSpace(accountName))
+            if (isExemptAccount || config == null || string.IsNullOrWhiteSpace(accountName))
                 return false;
 
-            if (activityStore != null && config.CooldownSeconds > 0)
+            if (activityStore != null && config.MaxDailyLossUsd > 0.0)
+            {
+                string tradingDayKey = TradingSessionPolicy.GetTradingDayKey(utcNow, config);
+                AccountActivityState dailyLockState;
+                if (activityStore.TryGetDailyLossLock(accountName, tradingDayKey, out dailyLockState))
+                {
+                    reason = DailyLossPolicy.BuildAccountBlockReason(accountName, config, dailyLockState, utcNow);
+                    return true;
+                }
+            }
+
+            if (config.EnforceTradingSession)
+            {
+                TradingSessionStatus sessionStatus = TradingSessionPolicy.Evaluate(utcNow, config);
+                if (!sessionStatus.IsWithinTradingSession)
+                {
+                    reason = string.Format("账户 [{0}] {1}", accountName, sessionStatus.BlockReason);
+                    return true;
+                }
+            }
+
+            if (!isCooldownExempt && activityStore != null && config.CooldownSeconds > 0)
             {
                 int remaining = activityStore.GetRemainingCooldownSeconds(accountName, utcNow);
                 if (remaining > 0)
@@ -66,7 +117,7 @@ namespace NinjaTraderRiskControl.Core
             DailyActivityStore activityStore,
             DateTime utcNow)
         {
-            return Evaluate(accountName, netPosition, 0, config, activityStore, utcNow);
+            return Evaluate(accountName, netPosition, 0, config, activityStore, utcNow, false);
         }
 
         public static PreTradePermissions Evaluate(
@@ -77,12 +128,52 @@ namespace NinjaTraderRiskControl.Core
             DailyActivityStore activityStore,
             DateTime utcNow)
         {
+            return Evaluate(accountName, netPosition, orderQuantity, config, activityStore, utcNow, false);
+        }
+
+        public static PreTradePermissions Evaluate(
+            string accountName,
+            int netPosition,
+            int orderQuantity,
+            RiskConfig config,
+            DailyActivityStore activityStore,
+            DateTime utcNow,
+            bool isExemptAccount)
+        {
+            return Evaluate(
+                accountName,
+                netPosition,
+                orderQuantity,
+                config,
+                activityStore,
+                utcNow,
+                isExemptAccount,
+                isExemptAccount);
+        }
+
+        public static PreTradePermissions Evaluate(
+            string accountName,
+            int netPosition,
+            int orderQuantity,
+            RiskConfig config,
+            DailyActivityStore activityStore,
+            DateTime utcNow,
+            bool isExemptAccount,
+            bool isCooldownExempt)
+        {
             PreTradePermissions perms = PreTradePermissions.Unrestricted();
-            if (config == null || string.IsNullOrWhiteSpace(accountName))
+            if (isExemptAccount || config == null || string.IsNullOrWhiteSpace(accountName))
                 return perms;
 
             string accountBlockReason;
-            bool accountBlocked = IsAccountBlockedForOpening(accountName, config, activityStore, utcNow, out accountBlockReason);
+            bool accountBlocked = IsAccountBlockedForOpening(
+                accountName,
+                config,
+                activityStore,
+                utcNow,
+                false,
+                isCooldownExempt,
+                out accountBlockReason);
             perms.IsAccountBlockedForOpening = accountBlocked;
             perms.AccountBlockReason = accountBlockReason;
 
@@ -113,7 +204,7 @@ namespace NinjaTraderRiskControl.Core
                 }
             }
 
-            if (config.CooldownSeconds > 0)
+            if (!isCooldownExempt && config.CooldownSeconds > 0)
             {
                 string durationText = RiskConfig.FormatDuration(config.CooldownSeconds);
 
@@ -146,6 +237,58 @@ namespace NinjaTraderRiskControl.Core
                             orderQuantity,
                             netPosition,
                             durationText);
+                    }
+                }
+            }
+
+            if (config.MaxContracts > 0)
+            {
+                int maxContracts = config.MaxContracts;
+                if (Math.Abs(netPosition) > maxContracts && perms.CanReverse)
+                {
+                    perms.CanReverse = false;
+                    perms.ReverseBlockReason = string.Format("当前持仓 ({0}) 超过最大仓位限制 ({1} 手)，禁止反手",
+                        OrderConfirmationPolicy.FormatPosition(netPosition), maxContracts);
+                }
+
+                if (orderQuantity > 0)
+                {
+                    int projectedBuy = netPosition + orderQuantity;
+                    bool isBuyStrictlyReducing = netPosition < 0 && projectedBuy <= 0;
+                    if (!isBuyStrictlyReducing && Math.Abs(projectedBuy) > maxContracts && perms.CanBuy)
+                    {
+                        perms.CanBuy = false;
+                        perms.BuyBlockReason = netPosition == 0
+                            ? string.Format("下单数量 ({0} 手) 超过最大仓位限制 ({1} 手)，请将数量调至 <= {1}", orderQuantity, maxContracts)
+                            : string.Format("当前持仓 ({0}) + 买入 ({1} 手) 将达到 {2} 手，超过最大仓位限制 ({3} 手)",
+                                OrderConfirmationPolicy.FormatPosition(netPosition), orderQuantity, Math.Abs(projectedBuy), maxContracts);
+                    }
+
+                    int projectedSell = netPosition - orderQuantity;
+                    bool isSellStrictlyReducing = netPosition > 0 && projectedSell >= 0;
+                    if (!isSellStrictlyReducing && Math.Abs(projectedSell) > maxContracts && perms.CanSell)
+                    {
+                        perms.CanSell = false;
+                        perms.SellBlockReason = netPosition == 0
+                            ? string.Format("下单数量 ({0} 手) 超过最大仓位限制 ({1} 手)，请将数量调至 <= {1}", orderQuantity, maxContracts)
+                            : string.Format("当前持仓 ({0}) + 卖出 ({1} 手) 将达到 {2} 手，超过最大仓位限制 ({3} 手)",
+                                OrderConfirmationPolicy.FormatPosition(netPosition), orderQuantity, Math.Abs(projectedSell), maxContracts);
+                    }
+                }
+                else
+                {
+                    if (netPosition >= maxContracts && perms.CanBuy)
+                    {
+                        perms.CanBuy = false;
+                        perms.BuyBlockReason = string.Format("当前持仓 ({0}) 已达到最大仓位限制 ({1} 手)，禁止继续加仓",
+                            OrderConfirmationPolicy.FormatPosition(netPosition), maxContracts);
+                    }
+
+                    if (netPosition <= -maxContracts && perms.CanSell)
+                    {
+                        perms.CanSell = false;
+                        perms.SellBlockReason = string.Format("当前持仓 ({0}) 已达到最大仓位限制 ({1} 手)，禁止继续加仓",
+                            OrderConfirmationPolicy.FormatPosition(netPosition), maxContracts);
                     }
                 }
             }

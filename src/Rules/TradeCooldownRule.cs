@@ -39,6 +39,9 @@ namespace NinjaTraderRiskControl.Rules
             if (config == null || input == null || input.TargetOrder == null || activityStore == null)
                 return RiskDecision.Allowed;
 
+            if (input.IsSimulationAccount || input.IsCooldownExempt)
+                return RiskDecision.Allowed;
+
             OrderSnapshot target = input.TargetOrder;
             if (target.IsInternalRiskOrder || !target.IsActiveWorking || target.RemainingQuantity <= 0)
                 return RiskDecision.Allowed;

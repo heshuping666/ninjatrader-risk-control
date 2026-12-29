@@ -36,15 +36,38 @@ namespace NinjaTraderRiskControl.Core
         public string AccountName { get; private set; }
         public OrderSnapshot TargetOrder { get; private set; }
         public int NetPosition { get; private set; }
+        public bool IsSimulationAccount { get; private set; }
+        public bool IsCooldownExempt { get; private set; }
 
         public OrderEvaluationInput(
             string accountName,
             OrderSnapshot targetOrder,
             int netPosition)
+            : this(accountName, targetOrder, netPosition, false, false)
+        {
+        }
+
+        public OrderEvaluationInput(
+            string accountName,
+            OrderSnapshot targetOrder,
+            int netPosition,
+            bool isExemptAccount)
+            : this(accountName, targetOrder, netPosition, isExemptAccount, isExemptAccount)
+        {
+        }
+
+        public OrderEvaluationInput(
+            string accountName,
+            OrderSnapshot targetOrder,
+            int netPosition,
+            bool isExemptAccount,
+            bool isCooldownExempt)
         {
             AccountName = accountName ?? string.Empty;
             TargetOrder = targetOrder;
             NetPosition = netPosition;
+            IsSimulationAccount = isExemptAccount;
+            IsCooldownExempt = isExemptAccount || isCooldownExempt;
         }
     }
 }

@@ -26,9 +26,9 @@ namespace NinjaTraderRiskControl.UI
         public RiskControlWindow()
         {
             Caption = "Risk Control";
-            Width = 820;
-            Height = 560;
-            MinWidth = 680;
+            Width = 960;
+            Height = 580;
+            MinWidth = 780;
             MinHeight = 460;
 
             tabControl = new TabControl();
@@ -74,6 +74,8 @@ namespace NinjaTraderRiskControl.UI
     {
         public string AccountName { get; set; }
         public string ConnectionStatus { get; set; }
+        public string DailyPnlText { get; set; }
+        public Brush DailyPnlBrush { get; set; }
         public string CooldownStatus { get; set; }
         public Brush StatusBrush { get; set; }
         public string LastExitInstrument { get; set; }
@@ -142,7 +144,7 @@ namespace NinjaTraderRiskControl.UI
 
             ApplyLightControlResources(root);
 
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(235) });
             root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
@@ -223,7 +225,7 @@ namespace NinjaTraderRiskControl.UI
             statusRow.Children.Add(engineStatusText);
             topSection.Children.Add(statusRow);
 
-            topSection.Children.Add(CreateSectionLabel("全局冷静期规则"));
+            topSection.Children.Add(CreateSectionLabel("风控规则"));
             Border ruleBox = new Border
             {
                 Background = HeaderBgBrush,
@@ -234,11 +236,11 @@ namespace NinjaTraderRiskControl.UI
             };
             ruleSummaryText = new TextBlock
             {
-                Text = "一笔订单平仓结束后，30 分钟内禁止下新单。\n\n• 对所有账户生效\n• 禁止直接反手绕过\n• 不影响已有持仓平仓",
+                Text = "1. 每日亏损上限：当日盈亏（已实现+浮动）触及 -$200.00 时自动强平、撤单并锁定账户，至美东 17:00（Globex 日切）自动重置。\n\n2. 欧盘交易时段：仅允许伦敦 07:00 至美东 17:00 开仓，欧盘前禁止开新单（不影响平仓）。\n\n3. 最大仓位限制：所有品种（含 MNQ/MGC/MES）最多 1 手，超手数禁止开仓/加仓（不影响平仓）。\n\n4. 平仓冷静期：平仓结束后 30 分钟内禁止下新单（仅实盘/资金方账户，模拟账户已关闭）。\n\n5. 下单大周期确认：\n• 1H 上涨：仅允许 Buy，禁止 Sell\n• 1H 下跌：仅允许 Sell，禁止 Buy\n• 1H 震荡：仅允许 5M 摸顶下跌卖 / 摸底上涨买\n\n6. 止损调整确认（第2次起）：\n• 做多：形成更高高点后移至新低点\n• 做空：形成更低低点后移至最近高点\n\n• 模拟账户（Sim101/SIM01）：除冷静期外全部生效\n• 回放账户（Playback101）：已排除",
                 FontSize = 11.5,
                 Foreground = TextPrimaryBrush,
                 TextWrapping = TextWrapping.Wrap,
-                LineHeight = 18
+                LineHeight = 17
             };
             ruleBox.Child = ruleSummaryText;
             topSection.Children.Add(ruleBox);
@@ -259,7 +261,13 @@ namespace NinjaTraderRiskControl.UI
             };
             topSection.Children.Add(interceptedStatText);
 
-            border.Child = topSection;
+            ScrollViewer sidebarScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = topSection
+            };
+            border.Child = sidebarScroll;
             return border;
         }
 
@@ -274,7 +282,7 @@ namespace NinjaTraderRiskControl.UI
 
             TextBlock title = new TextBlock
             {
-                Text = "所有账户冷静期状态（实时倒计时）",
+                Text = "受控账户风控状态（实时倒计时）",
                 FontSize = 13,
                 FontWeight = FontWeights.Bold,
                 Foreground = TextPrimaryBrush,
@@ -296,25 +304,31 @@ namespace NinjaTraderRiskControl.UI
             gv.Columns.Add(new GridViewColumn
             {
                 Header = "账户",
-                Width = 185,
+                Width = 155,
                 DisplayMemberBinding = new Binding("AccountName")
             });
             gv.Columns.Add(new GridViewColumn
             {
                 Header = "连接状态",
-                Width = 85,
+                Width = 70,
                 DisplayMemberBinding = new Binding("ConnectionStatus")
             });
             gv.Columns.Add(new GridViewColumn
             {
-                Header = "冷静期状态",
-                Width = 220,
+                Header = "当日盈亏 / 上限",
+                Width = 155,
+                CellTemplate = CreateColoredTextTemplate("DailyPnlText", "DailyPnlBrush")
+            });
+            gv.Columns.Add(new GridViewColumn
+            {
+                Header = "风控状态",
+                Width = 240,
                 CellTemplate = CreateColoredTextTemplate("CooldownStatus", "StatusBrush")
             });
             gv.Columns.Add(new GridViewColumn
             {
                 Header = "上次平仓标的",
-                Width = 100,
+                Width = 85,
                 DisplayMemberBinding = new Binding("LastExitInstrument")
             });
 
@@ -516,9 +530,26 @@ namespace NinjaTraderRiskControl.UI
             engineStatusDot.Fill = DotActiveBrush;
             engineStatusText.Text = "强制执行中 (ACTIVE)";
 
+            DateTime utcNow = DateTime.UtcNow;
+            TradingSessionStatus session = TradingSessionPolicy.Evaluate(utcNow, cfg);
+            string dailyLossLine = cfg.MaxDailyLossUsd > 0.0
+                ? string.Format("1. 每日亏损上限：当日总盈亏（已实现+浮动）触及 -{0} 时自动强平、撤单并锁定账户，美东 {1}（北京 {2}）自动重置。",
+                    DailyLossPolicy.FormatUnsignedUsd(cfg.MaxDailyLossUsd),
+                    session.EndEasternLabel,
+                    session.EndBeijingLabel)
+                : "1. 每日亏损上限：已关闭。";
+
+            string sessionLine = cfg.EnforceTradingSession
+                ? string.Format("2. 欧盘交易时段：{0}，欧盘前禁止开新单（自动适配夏/冬令时，不影响平仓）。",
+                    TradingSessionPolicy.FormatSessionWindowSummary(utcNow, cfg))
+                : "2. 欧盘交易时段：已关闭。";
+
             ruleSummaryText.Text = string.Format(
-                "一笔订单平仓结束后，{0} 内禁止下新单。\n\n• 强制执行，不可暂停\n• 对所有账户生效\n• 禁止直接反手绕过\n• 不影响已有持仓平仓",
-                RiskConfig.FormatDuration(cfg.CooldownSeconds));
+                "{0}\n\n{1}\n\n3. 最大仓位限制：所有品种（含 MNQ/MGC/MES）最多 {3} 手，超手数禁止开仓/加仓（不影响平仓）。\n\n4. 平仓冷静期：平仓结束后 {2} 内禁止下新单（仅实盘/资金方账户，模拟账户已关闭）。\n\n5. 下单大周期确认：\n• 1H 上涨：仅允许 Buy，禁止 Sell\n• 1H 下跌：仅允许 Sell，禁止 Buy\n• 1H 震荡：仅允许 5M 摸顶下跌卖 / 摸底上涨买\n\n6. 止损调整确认（第2次起）：\n• 做多：形成更高高点后移至新低点\n• 做空：形成更低低点后移至最近高点\n\n• 强制执行，不可暂停\n• 模拟账户（Sim101/SIM01）：除冷静期外全部生效\n• 回放账户（Playback101）：已排除",
+                dailyLossLine,
+                sessionLine,
+                RiskConfig.FormatDuration(cfg.CooldownSeconds),
+                cfg.MaxContracts);
         }
 
         private void RefreshStats()
@@ -551,24 +582,102 @@ namespace NinjaTraderRiskControl.UI
             });
 
             DateTime utcNow = DateTime.UtcNow;
+            TradingSessionStatus sessionStatus = TradingSessionPolicy.Evaluate(utcNow, engine.Config);
+            string tradingDayKey = TradingSessionPolicy.GetTradingDayKey(utcNow, engine.Config);
+            double maxDailyLoss = engine.Config.MaxDailyLossUsd;
+            int secondsUntilReset = (sessionStatus.SessionEndUtc > utcNow)
+                ? (int)Math.Ceiling((sessionStatus.SessionEndUtc - utcNow).TotalSeconds)
+                : 0;
             accountRows.Clear();
 
             for (int i = 0; i < connected.Count; i++)
             {
                 Account acc = connected[i];
-                int remaining = engine.ActivityStore != null
+                bool isCooldownExempt = RiskControlRuntime.IsCooldownExemptAccount(acc);
+                int remaining = (!isCooldownExempt && engine.ActivityStore != null)
                     ? engine.ActivityStore.GetRemainingCooldownSeconds(acc.Name, utcNow)
                     : 0;
                 AccountActivityState state = engine.ActivityStore != null
                     ? engine.ActivityStore.GetAccountStateSnapshot(acc.Name)
                     : null;
 
+                AccountActivityState dailyLockState = null;
+                bool isDailyLossLocked = maxDailyLoss > 0.0 &&
+                    engine.ActivityStore != null &&
+                    engine.ActivityStore.TryGetDailyLossLock(acc.Name, tradingDayKey, out dailyLockState);
+
+                AccountPnlSnapshot pnl = engine.GetAccountPnlSnapshot(acc.Name);
+                string dailyPnlText;
+                Brush dailyPnlBrush;
+                if (maxDailyLoss > 0.0)
+                {
+                    string limitLabel = "-" + DailyLossPolicy.FormatUnsignedUsd(maxDailyLoss);
+                    if (pnl != null && pnl.IsValid)
+                    {
+                        dailyPnlText = string.Format("{0} / {1}",
+                            DailyLossPolicy.FormatSignedUsd(pnl.TotalDailyPnlUsd),
+                            limitLabel);
+                        if (isDailyLossLocked || pnl.TotalDailyPnlUsd <= -(maxDailyLoss * 0.75))
+                            dailyPnlBrush = BlockedBrush;
+                        else if (pnl.TotalDailyPnlUsd < 0.0)
+                            dailyPnlBrush = WarningBrush;
+                        else
+                            dailyPnlBrush = ReadyBrush;
+                    }
+                    else if (isDailyLossLocked && dailyLockState != null)
+                    {
+                        dailyPnlText = string.Format("{0} / {1}",
+                            DailyLossPolicy.FormatSignedUsd(dailyLockState.DailyLossTriggeredPnlUsd),
+                            limitLabel);
+                        dailyPnlBrush = BlockedBrush;
+                    }
+                    else
+                    {
+                        dailyPnlText = "-- / " + limitLabel;
+                        dailyPnlBrush = TextMutedBrush;
+                    }
+                }
+                else
+                {
+                    dailyPnlText = (pnl != null && pnl.IsValid)
+                        ? DailyLossPolicy.FormatSignedUsd(pnl.TotalDailyPnlUsd) + " (无上限)"
+                        : "已关闭";
+                    dailyPnlBrush = TextMutedBrush;
+                }
+
                 string statusText;
                 Brush statusBrush;
-                if (remaining > 0)
+                bool sessionBlocked = sessionStatus.IsEnforced && !sessionStatus.IsWithinTradingSession;
+                if (isDailyLossLocked)
+                {
+                    statusText = string.Format("日亏锁仓 (北京 {0} 重置，剩余 {1})",
+                        sessionStatus.EndBeijingLabel,
+                        RiskConfig.FormatDuration(secondsUntilReset));
+                    statusBrush = BlockedBrush;
+                }
+                else if (sessionBlocked && remaining > 0)
+                {
+                    statusText = string.Format("等待欧盘 ({0}) / 冷静期 ({1})",
+                        RiskConfig.FormatDuration(sessionStatus.SecondsUntilSessionOpen),
+                        RiskConfig.FormatDuration(remaining));
+                    statusBrush = BlockedBrush;
+                }
+                else if (sessionBlocked)
+                {
+                    statusText = string.Format("等待欧盘 (北京 {0} 开放，剩余 {1})",
+                        sessionStatus.StartBeijingLabel,
+                        RiskConfig.FormatDuration(sessionStatus.SecondsUntilSessionOpen));
+                    statusBrush = BlockedBrush;
+                }
+                else if (remaining > 0)
                 {
                     statusText = string.Format("冷静期中 (剩余 {0})", RiskConfig.FormatDuration(remaining));
                     statusBrush = BlockedBrush;
+                }
+                else if (isCooldownExempt)
+                {
+                    statusText = "可正常下单（模拟账户·无冷静期）";
+                    statusBrush = ReadyBrush;
                 }
                 else
                 {
@@ -584,6 +693,8 @@ namespace NinjaTraderRiskControl.UI
                 {
                     AccountName = acc.Name,
                     ConnectionStatus = "已连接",
+                    DailyPnlText = dailyPnlText,
+                    DailyPnlBrush = dailyPnlBrush,
                     CooldownStatus = statusText,
                     StatusBrush = statusBrush,
                     LastExitInstrument = lastInstr

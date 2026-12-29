@@ -17,6 +17,7 @@ namespace NinjaTraderRiskControl.Core
     /// </summary>
     public static class RiskControlRuntime
     {
+        private const string ActiveShutdownKey = "NinjaTraderRiskControl.ActiveShutdown.v1";
         private static readonly object syncRoot = new object();
         private static readonly HashSet<Account> subscribedAccounts = new HashSet<Account>();
         private static PreTradeUiGuard uiGuard;
@@ -32,6 +33,19 @@ namespace NinjaTraderRiskControl.Core
 
         public static void Initialize()
         {
+            Action previousShutdown = AppDomain.CurrentDomain.GetData(ActiveShutdownKey) as Action;
+            if (previousShutdown != null && previousShutdown != (Action)Shutdown)
+            {
+                try
+                {
+                    previousShutdown();
+                }
+                catch
+                {
+                    // Ignore errors shutting down previous hot-reloaded instance.
+                }
+            }
+
             lock (syncRoot)
             {
                 if (initialized)
@@ -54,6 +68,7 @@ namespace NinjaTraderRiskControl.Core
                 Engine = new RiskEngine(config, logger, activityStore);
                 uiGuard = new PreTradeUiGuard();
                 initialized = true;
+                AppDomain.CurrentDomain.SetData(ActiveShutdownKey, (Action)Shutdown);
 
                 activityStore.ActivityChanged += RequestPreTradeSync;
                 Account.AccountStatusUpdate += OnAccountStatusUpdate;
@@ -62,8 +77,18 @@ namespace NinjaTraderRiskControl.Core
 
                 EnsureAllAccountsSubscribedLocked();
                 uiGuard.Start();
+                string sessionSummary = config.EnforceTradingSession
+                    ? "欧盘交易时段限制：" + TradingSessionPolicy.FormatSessionWindowSummary(DateTime.UtcNow, config) + "；"
+                    : "交易时段限制已关闭；";
+                string dailyLossSummary = config.MaxDailyLossUsd > 0.0
+                    ? string.Format("每日亏损上限 -{0}（已实现+浮动，触及自动强平并锁仓至美东 {1} 重置）；",
+                        DailyLossPolicy.FormatUnsignedUsd(config.MaxDailyLossUsd),
+                        config.SessionEndEasternTime)
+                    : "每日亏损上限已关闭；";
                 logger.Info(string.Format(
-                    "RiskControl 插件已启动：所有账户平仓结束后强制冷静期 {0}（发单前拦截已开启）。配置文件: {1}",
+                    "RiskControl 插件已启动：{0}{1}平仓冷静期 {2}（实盘/资金方账户启用全部规则；模拟账户如 Sim101/SIM01 启用除冷静期外的全部规则；已排除回放账户 Playback101，发单前拦截已开启）。配置文件: {3}",
+                    dailyLossSummary,
+                    sessionSummary,
                     RiskConfig.FormatDuration(config.CooldownSeconds),
                     ConfigFilePath));
             }
@@ -100,7 +125,10 @@ namespace NinjaTraderRiskControl.Core
             }
 
             for (int i = 0; i < snapshot.Count; i++)
+            {
+                engine.CheckDailyLossLimit(snapshot[i]);
                 engine.SyncAccountPreTradeStatus(snapshot[i]);
+            }
         }
 
         public static void EnsureAllAccountsSubscribed()
@@ -142,6 +170,8 @@ namespace NinjaTraderRiskControl.Core
                     {
                         acc.OrderUpdate -= OnAccountOrderUpdate;
                         acc.ExecutionUpdate -= OnAccountExecutionUpdate;
+                        acc.AccountItemUpdate -= OnAccountItemUpdate;
+                        acc.PositionUpdate -= OnAccountPositionUpdate;
                     }
                 }
                 subscribedAccounts.Clear();
@@ -152,14 +182,73 @@ namespace NinjaTraderRiskControl.Core
                 Engine = null;
                 ActivityStore = null;
                 initialized = false;
+
+                Action activeShutdown = AppDomain.CurrentDomain.GetData(ActiveShutdownKey) as Action;
+                if (activeShutdown == (Action)Shutdown)
+                    AppDomain.CurrentDomain.SetData(ActiveShutdownKey, null);
             }
+        }
+
+        /// <summary>
+        /// Returns true for NinjaTrader 8 Simulator accounts (e.g., Sim101 / SIM01).
+        /// Simulator accounts enforce all risk control rules EXCEPT post-trade cooldown.
+        /// </summary>
+        public static bool IsSimulatorAccount(Account account)
+        {
+            if (account == null)
+                return false;
+            if (account.Provider == Provider.Simulator)
+                return true;
+            return string.Equals(account.Name, Account.SimulationAccountName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(account.Name, "SIM01", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns true for NinjaTrader 8 Market Replay / Playback accounts (e.g., Playback101).
+        /// </summary>
+        public static bool IsPlaybackAccount(Account account)
+        {
+            if (account == null)
+                return false;
+            if (account.Provider == Provider.Playback)
+                return true;
+            return string.Equals(account.Name, Account.PlaybackAccountName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns true for accounts completely exempt from all risk control rules (Playback / Backtest).
+        /// Simulator accounts (Sim101 / SIM01) are NOT exempt here; they enforce all rules except cooldown.
+        /// </summary>
+        public static bool IsCompletelyExemptAccount(Account account)
+        {
+            if (account == null)
+                return false;
+            if (string.Equals(account.Name, "Backtest", StringComparison.OrdinalIgnoreCase))
+                return true;
+            return IsPlaybackAccount(account);
+        }
+
+        /// <summary>
+        /// Returns true for accounts exempt from the post-trade cooldown rule (Simulator + Playback + Backtest).
+        /// </summary>
+        public static bool IsCooldownExemptAccount(Account account)
+        {
+            return IsCompletelyExemptAccount(account) || IsSimulatorAccount(account);
+        }
+
+        /// <summary>
+        /// Legacy helper: returns true for built-in Simulator or Playback accounts.
+        /// </summary>
+        public static bool IsBuiltInSimulationAccount(Account account)
+        {
+            return IsSimulatorAccount(account) || IsPlaybackAccount(account);
         }
 
         public static bool IsMonitorableAccount(Account account)
         {
             if (account == null || string.IsNullOrEmpty(account.Name))
                 return false;
-            if (string.Equals(account.Name, "Backtest", StringComparison.OrdinalIgnoreCase))
+            if (IsCompletelyExemptAccount(account))
                 return false;
             if (account.AccountStatus == AccountStatus.Disabled || account.AccountStatus == AccountStatus.Excluded)
                 return false;
@@ -196,14 +285,69 @@ namespace NinjaTraderRiskControl.Core
                     Account acc = toRemove[i];
                     acc.OrderUpdate -= OnAccountOrderUpdate;
                     acc.ExecutionUpdate -= OnAccountExecutionUpdate;
+                    acc.AccountItemUpdate -= OnAccountItemUpdate;
+                    acc.PositionUpdate -= OnAccountPositionUpdate;
                     subscribedAccounts.Remove(acc);
                 }
             }
 
             for (int i = 0; i < snapshot.Count; i++)
             {
-                if (IsMonitorableAccount(snapshot[i]))
-                    SubscribeAccountLocked(snapshot[i]);
+                Account acc = snapshot[i];
+                if (IsCompletelyExemptAccount(acc))
+                {
+                    ReleaseLegacyExemptAccountLockLocked(acc);
+                    continue;
+                }
+
+                if (IsCooldownExemptAccount(acc))
+                    ReleaseLegacyCooldownLockLocked(acc);
+
+                if (IsMonitorableAccount(acc))
+                    SubscribeAccountLocked(acc);
+            }
+        }
+
+        private static void ReleaseLegacyExemptAccountLockLocked(Account account)
+        {
+            if (account == null || string.IsNullOrEmpty(account.Name))
+                return;
+
+            bool clearedCooldown = ActivityStore != null && ActivityStore.ClearCooldown(account.Name);
+            bool clearedDailyLoss = ActivityStore != null && ActivityStore.ClearDailyLossLock(account.Name);
+            if ((clearedCooldown || clearedDailyLoss) && account.AccountStatus == AccountStatus.LiquidationOnly)
+            {
+                try
+                {
+                    account.AccountStatus = AccountStatus.Enabled;
+                    if (Engine != null && Engine.Logger != null)
+                        Engine.Logger.Info(string.Format("[{0}] 回放账户已豁免全部风控规则，账户已恢复为 Enabled。", account.Name));
+                }
+                catch
+                {
+                    // Ignore status restore errors.
+                }
+            }
+        }
+
+        private static void ReleaseLegacyCooldownLockLocked(Account account)
+        {
+            if (account == null || string.IsNullOrEmpty(account.Name))
+                return;
+
+            bool clearedCooldown = ActivityStore != null && ActivityStore.ClearCooldown(account.Name);
+            if (clearedCooldown && account.AccountStatus == AccountStatus.LiquidationOnly)
+            {
+                try
+                {
+                    account.AccountStatus = AccountStatus.Enabled;
+                    if (Engine != null && Engine.Logger != null)
+                        Engine.Logger.Info(string.Format("[{0}] 模拟账户已豁免冷静期，已清除历史冷静期锁定（其余风控规则继续生效）。", account.Name));
+                }
+                catch
+                {
+                    // Ignore status restore errors.
+                }
             }
         }
 
@@ -214,12 +358,20 @@ namespace NinjaTraderRiskControl.Core
 
             account.OrderUpdate += OnAccountOrderUpdate;
             account.ExecutionUpdate += OnAccountExecutionUpdate;
+            account.AccountItemUpdate += OnAccountItemUpdate;
+            account.PositionUpdate += OnAccountPositionUpdate;
             subscribedAccounts.Add(account);
 
             if (Engine != null)
             {
                 if (Engine.Logger != null)
-                    Engine.Logger.Info("已挂载账户冷静期监控: " + account.Name);
+                {
+                    string modeLabel = IsCooldownExemptAccount(account)
+                        ? "已挂载模拟账户风控监控（已关闭冷静期，其余规则含日亏上限生效）: "
+                        : "已挂载账户风控监控（全部规则含日亏上限与冷静期生效）: ";
+                    Engine.Logger.Info(modeLabel + account.Name);
+                }
+                Engine.CheckDailyLossLimit(account);
                 Engine.SyncAccountPreTradeStatus(account);
             }
         }
@@ -279,6 +431,22 @@ namespace NinjaTraderRiskControl.Core
                 engine.HandleExecutionUpdate(account, e);
         }
 
+        private static void OnAccountItemUpdate(object sender, AccountItemEventArgs e)
+        {
+            RiskEngine engine = Engine;
+            Account account = sender as Account;
+            if (engine != null && account != null)
+                engine.HandleAccountItemUpdate(account, e);
+        }
+
+        private static void OnAccountPositionUpdate(object sender, PositionEventArgs e)
+        {
+            RiskEngine engine = Engine;
+            Account account = sender as Account;
+            if (engine != null && account != null)
+                engine.HandlePositionUpdate(account, e);
+        }
+
         private static void OnAccountSimulationReset(object sender, EventArgs e)
         {
             RiskEngine engine = Engine;
@@ -310,7 +478,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (State == State.SetDefaults)
             {
                 Name = "RiskControlAddOn";
-                Description = "Personal risk control plugin for NinjaTrader 8 (enforces 30-minute post-trade cooldown across all accounts).";
+                Description = "Personal risk control plugin for NinjaTrader 8 (enforces 30-minute post-trade cooldown on non-simulation accounts).";
             }
             else if (State == State.Active)
             {

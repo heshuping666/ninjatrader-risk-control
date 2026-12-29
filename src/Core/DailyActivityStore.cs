@@ -11,6 +11,10 @@ namespace NinjaTraderRiskControl.Core
         public long CooldownUntilUtcTicks { get; set; }
         public long LastExitUtcTicks { get; set; }
         public string LastExitInstrument { get; set; }
+        public string DailyLossLockedTradingDay { get; set; }
+        public long DailyLossLockedUtcTicks { get; set; }
+        public double DailyLossTriggeredPnlUsd { get; set; }
+        public double DailyLossLimitUsd { get; set; }
     }
 
     /// <summary>
@@ -67,9 +71,115 @@ namespace NinjaTraderRiskControl.Core
                     AccountName = state.AccountName,
                     CooldownUntilUtcTicks = state.CooldownUntilUtcTicks,
                     LastExitUtcTicks = state.LastExitUtcTicks,
-                    LastExitInstrument = state.LastExitInstrument
+                    LastExitInstrument = state.LastExitInstrument,
+                    DailyLossLockedTradingDay = state.DailyLossLockedTradingDay,
+                    DailyLossLockedUtcTicks = state.DailyLossLockedUtcTicks,
+                    DailyLossTriggeredPnlUsd = state.DailyLossTriggeredPnlUsd,
+                    DailyLossLimitUsd = state.DailyLossLimitUsd
                 };
             }
+        }
+
+        public bool IsDailyLossLocked(string accountName, string tradingDayKey)
+        {
+            AccountActivityState unused;
+            return TryGetDailyLossLock(accountName, tradingDayKey, out unused);
+        }
+
+        public bool TryGetDailyLossLock(string accountName, string tradingDayKey, out AccountActivityState lockState)
+        {
+            lockState = null;
+            if (string.IsNullOrWhiteSpace(accountName) || string.IsNullOrWhiteSpace(tradingDayKey))
+                return false;
+
+            lock (syncRoot)
+            {
+                AccountActivityState state;
+                if (!states.TryGetValue(accountName.Trim(), out state))
+                    return false;
+
+                if (!string.Equals(state.DailyLossLockedTradingDay, tradingDayKey.Trim(), StringComparison.Ordinal))
+                    return false;
+
+                lockState = new AccountActivityState
+                {
+                    AccountName = state.AccountName,
+                    CooldownUntilUtcTicks = state.CooldownUntilUtcTicks,
+                    LastExitUtcTicks = state.LastExitUtcTicks,
+                    LastExitInstrument = state.LastExitInstrument,
+                    DailyLossLockedTradingDay = state.DailyLossLockedTradingDay,
+                    DailyLossLockedUtcTicks = state.DailyLossLockedUtcTicks,
+                    DailyLossTriggeredPnlUsd = state.DailyLossTriggeredPnlUsd,
+                    DailyLossLimitUsd = state.DailyLossLimitUsd
+                };
+                return true;
+            }
+        }
+
+        public bool RecordDailyLossBreach(
+            string accountName,
+            string tradingDayKey,
+            DateTime utcNow,
+            double triggeredPnlUsd,
+            double limitUsd)
+        {
+            if (string.IsNullOrWhiteSpace(accountName) || string.IsNullOrWhiteSpace(tradingDayKey))
+                return false;
+
+            string key = accountName.Trim();
+            string dayKey = tradingDayKey.Trim();
+            long nowTicks = ToUtcTicks(utcNow);
+            bool newlyLocked = false;
+
+            lock (syncRoot)
+            {
+                AccountActivityState state = GetOrCreateStateLocked(key);
+                if (!string.Equals(state.DailyLossLockedTradingDay, dayKey, StringComparison.Ordinal))
+                {
+                    state.DailyLossLockedTradingDay = dayKey;
+                    state.DailyLossLockedUtcTicks = nowTicks;
+                    state.DailyLossTriggeredPnlUsd = triggeredPnlUsd;
+                    state.DailyLossLimitUsd = limitUsd;
+                    newlyLocked = true;
+                }
+            }
+
+            if (newlyLocked)
+            {
+                SaveToDisk();
+                NotifyChanged();
+            }
+
+            return newlyLocked;
+        }
+
+        public bool ClearDailyLossLock(string accountName)
+        {
+            if (string.IsNullOrWhiteSpace(accountName))
+                return false;
+
+            bool changed = false;
+            lock (syncRoot)
+            {
+                AccountActivityState state;
+                if (states.TryGetValue(accountName.Trim(), out state) &&
+                    (!string.IsNullOrEmpty(state.DailyLossLockedTradingDay) || state.DailyLossLockedUtcTicks > 0))
+                {
+                    state.DailyLossLockedTradingDay = string.Empty;
+                    state.DailyLossLockedUtcTicks = 0;
+                    state.DailyLossTriggeredPnlUsd = 0.0;
+                    state.DailyLossLimitUsd = 0.0;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                SaveToDisk();
+                NotifyChanged();
+            }
+
+            return changed;
         }
 
         public void RecordExitToFlat(string accountName, string instrumentName, DateTime utcNow, int cooldownSeconds)
@@ -129,11 +239,18 @@ namespace NinjaTraderRiskControl.Core
                 AccountActivityState state;
                 if (states.TryGetValue(accountName.Trim(), out state))
                 {
-                    if (state.CooldownUntilUtcTicks > 0 || state.LastExitUtcTicks > 0)
+                    if (state.CooldownUntilUtcTicks > 0 ||
+                        state.LastExitUtcTicks > 0 ||
+                        !string.IsNullOrEmpty(state.DailyLossLockedTradingDay) ||
+                        state.DailyLossLockedUtcTicks > 0)
                         changed = true;
                     state.CooldownUntilUtcTicks = 0;
                     state.LastExitUtcTicks = 0;
                     state.LastExitInstrument = string.Empty;
+                    state.DailyLossLockedTradingDay = string.Empty;
+                    state.DailyLossLockedUtcTicks = 0;
+                    state.DailyLossTriggeredPnlUsd = 0.0;
+                    state.DailyLossLimitUsd = 0.0;
                 }
             }
 
@@ -155,7 +272,11 @@ namespace NinjaTraderRiskControl.Core
                     AccountName = accountName,
                     CooldownUntilUtcTicks = 0,
                     LastExitUtcTicks = 0,
-                    LastExitInstrument = string.Empty
+                    LastExitInstrument = string.Empty,
+                    DailyLossLockedTradingDay = string.Empty,
+                    DailyLossLockedUtcTicks = 0,
+                    DailyLossTriggeredPnlUsd = 0.0,
+                    DailyLossLimitUsd = 0.0
                 };
                 states[accountName] = state;
             }

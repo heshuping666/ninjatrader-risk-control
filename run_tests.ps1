@@ -10,12 +10,19 @@ if (-not (Test-Path $buildDir)) {
 $testExe = Join-Path $buildDir "RiskControlTests.exe"
 $sources = @(
     (Join-Path $PSScriptRoot "src\Core\DailyActivityStore.cs"),
+    (Join-Path $PSScriptRoot "src\Core\DailyLossPolicy.cs"),
+    (Join-Path $PSScriptRoot "src\Core\OrderConfirmationPolicy.cs"),
+    (Join-Path $PSScriptRoot "src\Core\StopLossAdjustmentPolicy.cs"),
     (Join-Path $PSScriptRoot "src\Core\RiskConfig.cs"),
+    (Join-Path $PSScriptRoot "src\Core\TradingSessionPolicy.cs"),
     (Join-Path $PSScriptRoot "src\Core\PreTradeGateEvaluator.cs"),
     (Join-Path $PSScriptRoot "src\Core\RiskEvaluationContext.cs"),
     (Join-Path $PSScriptRoot "src\Core\RiskLogger.cs"),
     (Join-Path $PSScriptRoot "src\Rules\IRiskRule.cs"),
+    (Join-Path $PSScriptRoot "src\Rules\DailyLossLimitRule.cs"),
+    (Join-Path $PSScriptRoot "src\Rules\MaxPositionSizeRule.cs"),
     (Join-Path $PSScriptRoot "src\Rules\TradeCooldownRule.cs"),
+    (Join-Path $PSScriptRoot "src\Rules\TradingSessionRule.cs"),
     (Join-Path $PSScriptRoot "tests\RiskControlTests.cs")
 )
 
